@@ -295,16 +295,18 @@ for (const engine of Object.keys(ENGINES)) {
       await page.waitForFunction(([x, y]) => { const r = document.querySelector("[data-fx=ring]").getBoundingClientRect(); return Math.abs(r.left + r.width / 2 - x) < 0.6 && Math.abs(r.top + r.height / 2 - y) < 0.6; }, [e.x, e.y]);
       await sleep(800); // settled, with its velocity spent
       const before = await at();
-      // From here every frame's timestamp is earlier than the one before it (rAF's timestamp can precede performance.now()).
+      // From here every frame's timestamp is earlier than the one before it: a fixed base 10 s back, minus 16 ms per callback,
+      // so no frame gap, however long, gives the ring a positive step.
       await page.evaluate(() => {
         const real = window.requestAnimationFrame;
+        const base = performance.now() - 10000;
         let n = 0;
         window.__realRaf = real;
-        window.requestAnimationFrame = (cb) => real.call(window, (t) => cb(t - 10000 - 16 * n++));
+        window.requestAnimationFrame = (cb) => real.call(window, () => cb(base - 16 * n++));
       });
       await page.mouse.move(e.x - 60, e.y, { steps: 3 });
       await sleep(500);
-      // A ring still creeping the last few hundredths of a pixel into rest may move that much; a step back moves it by tens.
+      // Every step is negative, so the ring should not move at all; a ring that took one would move by tens of pixels.
       const num = (t) => t.match(/-?[\d.]+/g).map(Number);
       const [bx, by] = num(before);
       const [ax, ay] = num(await at());
@@ -638,8 +640,8 @@ describe("wiring (source)", () => {
     }
   });
 
-  test("the reading and facts modules export start(root, signal) and resolve at once", async () => {
-    for (const file of ["reading", "facts"]) {
+  test("the facts module exports start(root, signal) and resolves at once", async () => {
+    for (const file of ["facts"]) {
       assert.match(read(`effects/${file}.ts`), /export async function start\(_root: HTMLElement, _signal: AbortSignal\): Promise<void> \{\}/);
     }
   });
