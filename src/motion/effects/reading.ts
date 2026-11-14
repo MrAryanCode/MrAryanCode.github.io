@@ -5,7 +5,8 @@
 //
 // The scan and the tick draw run once per page view: a row that has scanned, and a tick that has been drawn or shown
 // drawn, is not run again after Play. Entry is read from the rows' rectangles on scroll, in an animation frame. A row
-// already in the viewport when `start` runs has not entered (D-066 item 3), so it neither scans nor draws; with the page
+// already in the viewport when `start` runs has not entered (D-066 item 3): a tick row partly in view stays drawn, and an
+// h2 row fully in view does not scan (one partly in view scans when it is fully in view, as the trigger says); with the page
 // at the top, `start` changes nothing in the document until the visitor scrolls (the hydration tests' quiet window).
 //
 // Text may not move independently of the document (A-1 (1), (e)): the scan bar is an empty element that moves by
@@ -191,7 +192,7 @@ export function start(root: HTMLElement, signal: AbortSignal): Promise<void> {
     queue();
   }
 
-  for (const row of rows) if (showing(row)) scanned.add(row);
+  for (const row of rows) if (inside(row)) scanned.add(row); // fully in view: it can no longer fully enter
 
   addEventListener("scroll", queue, { signal, passive: true });
   const resized = new ResizeObserver(queue);

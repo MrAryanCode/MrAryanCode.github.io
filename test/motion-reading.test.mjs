@@ -352,6 +352,21 @@ for (const engine of Object.keys(ENGINES)) {
       assert.equal(await page.evaluate(rows[2].rest), true, `a row in view at start never draws: ${await ticks()}`);
     }));
 
+    test("heading scan line: a row partly in view when tier 1 starts scans once it is fully in view", () => withPage("/", { pin: 0, paused: true }, async (page) => {
+      // The page loads paused, so tier 1 starts at Play, with the Skills row's top showing at the bottom of the viewport.
+      await page.evaluate(() => {
+        const r = document.querySelectorAll("[data-fx~=scan]")[1].getBoundingClientRect();
+        scrollTo({ top: scrollY + r.top - innerHeight + 10, behavior: "instant" });
+      });
+      await page.evaluate(() => document.querySelector(".pause").focus({ preventScroll: true }));
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => !document.documentElement.dataset.motion && Number(document.documentElement.dataset.tier) >= 1);
+      const r = await page.evaluate(() => { const b = document.querySelectorAll("[data-fx~=scan]")[1].getBoundingClientRect(); return { top: b.top, bottom: b.bottom, vh: innerHeight }; });
+      assert.ok(r.top < r.vh && r.bottom > r.vh, `the row is partly in view at Play: ${JSON.stringify(r)}`);
+      await bottomAt(page, "[data-fx~=scan]", 1, 0.9);
+      await page.waitForFunction(() => document.querySelector("[data-fx=scan-bar]")?.parentElement === document.querySelectorAll("[data-fx~=scan]")[1], undefined, { timeout: 3000 });
+    }));
+
     // ---- a quiet start: nothing written to the document until the visitor scrolls ----------------------------------------
 
     // The hydration tests (hydration.test.mjs, report.test.mjs) allow no DOM change in the 300 ms after hydration, and
