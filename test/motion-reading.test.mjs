@@ -56,6 +56,12 @@ const bottomAt = (page, selector, n, at) => page.evaluate(([s, n, at]) => {
 const slow = (page) => page.evaluate(() => {
   for (const a of document.getAnimations()) if (a.playState === "running" && a.effect?.target?.matches?.("[data-fx=scan-bar], .index, [data-fx~=ticks] path")) a.playbackRate = 0.1;
 });
+/** Records every DOM change inside the rows' hooks after parsing ends, as the hydration tests' counter does (an init script). */
+const QUIET = `window.__readingMutations = []; let armed = false;
+const obs = new MutationObserver((ms) => { if (!armed) return; for (const m of ms) { const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+  if (el?.closest("[data-fx~=progress], [data-fx~=scan], [data-fx~=ticks]")) window.__readingMutations.push(m.type + ":" + el.tagName + (m.attributeName ? "@" + m.attributeName : "")); } });
+obs.observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
+document.addEventListener("readystatechange", () => { if (document.readyState === "interactive") { obs.takeRecords(); armed = true; } });`;
 /** Counts every scan bar ever added to the page (an init script). */
 const COUNT_BARS = `window.__bars = 0; new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n.dataset?.fx === "scan-bar") window.__bars++; }).observe(document, { childList: true, subtree: true });`;
 
@@ -83,13 +89,21 @@ const rows = [
     // The final state: no bar, and every index number on its own value with no animation.
     rest: () => !document.querySelector("[data-fx=scan-bar]") && [...document.querySelectorAll(".index")].every((i) => i.getAnimations().length === 0 && i.style.counterReset === ""),
     async poke(page) { await bottomAt(page, "[data-fx~=scan]", 1, 0.9); }, // the Skills row
+    // After Play: the Skills row was in view when tier 1 restarted, so it has not entered (D-066 item 3); the next row
+    // enters from below the viewport. The module may start a little after the tier attribute is set, so the progress line
+    // moving near the top (no row in view) shows it listens before the row is brought in.
+    async enter(page) {
+      await page.evaluate(() => scrollTo({ top: 50, behavior: "instant" }));
+      await page.waitForFunction(() => document.querySelector("[data-fx~=progress]").style.transform !== "", undefined, { timeout: 3000 });
+      await bottomAt(page, "[data-fx~=scan]", 2, 0.9);
+    },
   },
   {
     name: "check ticks draw", rank: 5, path: "/",
     async hover(page) { await bottomAt(page, "[data-fx~=ticks]", 0, 0.8); }, // every row above the bottom 12%
     act: () => [...document.querySelectorAll("[data-fx~=ticks] path")].some((p) => p.getAnimations().some((a) => a.playState === "running")),
     // Drawn, with nothing left behind (svg-stroke-draw-waapi: cancel() leaves dasharray none and no animation).
-    rest: () => [...document.querySelectorAll("[data-fx~=ticks] path")].every((p) => p.getAnimations().length === 0 && getComputedStyle(p).strokeDasharray === "none" && !p.hasAttribute("pathLength")),
+    rest: () => [...document.querySelectorAll("[data-fx~=ticks] path")].every((p) => p.getAnimations().length === 0 && getComputedStyle(p).strokeDasharray === "none"),
     async poke(page) { await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" })); await sleep(100); await bottomAt(page, "[data-fx~=ticks]", 0, 0.8); },
     // The draw runs once per page view: after Play the drawn ticks stay drawn (the tick in the row's paused clause).
     again: true,
@@ -145,7 +159,7 @@ for (const engine of Object.keys(ENGINES)) {
           assert.equal(await page.evaluate(row.rest), true, `${row.name}: a drawn tick is hidden or drawn again after Play`);
           return;
         }
-        await row.poke(page);
+        await (row.enter ?? row.poke)(page);
         await page.waitForFunction(row.act);
       }));
 
@@ -283,10 +297,15 @@ for (const engine of Object.keys(ENGINES)) {
     test("check ticks draw: hidden until the row enters above the bottom 12%, then a 0.55 s ease-in-out stroke draw", () => withPage("/", { pin: 0 }, async (page) => {
       const state = () => page.evaluate(() => [...document.querySelectorAll("[data-fx~=ticks] path")].map((p) => {
         const a = p.getAnimations()[0];
-        return { offset: getComputedStyle(p).strokeDashoffset, dash: getComputedStyle(p).strokeDasharray, play: a?.playState ?? null };
+        return { offset: getComputedStyle(p).strokeDashoffset, dash: getComputedStyle(p).strokeDasharray, play: a?.playState ?? null, length: p.getTotalLength(), pathLength: p.getAttribute("pathLength") };
       }));
-      // Out of view at start: armed, hidden by the animation's backwards fill.
-      for (const s of await state()) assert.deepEqual(s, { offset: "1px", dash: "1px", play: "paused" }, "a tick out of view at start is hidden");
+      // Out of view at start: armed, hidden by the animation's backwards fill (one dash and one gap of the whole stroke,
+      // offset by the whole stroke), with no attribute written (the reference's getTotalLength() fallback).
+      for (const s of await state()) {
+        assert.equal(s.play, "paused", "a tick out of view at start is armed");
+        assert.equal(s.pathLength, null, "no pathLength attribute is written");
+        assert.ok(Math.abs(parseFloat(s.offset) - s.length) < 0.01 && Math.abs(parseFloat(s.dash) - s.length) < 0.01, `a tick out of view at start is hidden: ${JSON.stringify(s)}`);
+      }
       // In view, but inside the bottom 12%: not entered yet.
       await bottomAt(page, "[data-fx~=ticks] > li", 0, 0.95);
       await sleep(300);
@@ -300,11 +319,12 @@ for (const engine of Object.keys(ENGINES)) {
         a.currentTime = 137.5; // not the midpoint, so ease-in-out and linear differ (svg-stroke-draw-waapi)
         const quarter = getComputedStyle(a.effect.target).strokeDashoffset;
         a.play();
-        return { duration: t.duration, easing: t.easing, quarter };
+        return { duration: t.duration, easing: t.easing, quarter, length: a.effect.target.getTotalLength() };
       });
       assert.equal(timing.duration, 550);
       assert.equal(timing.easing, "ease-in-out");
-      assert.ok(Math.abs(parseFloat(timing.quarter) - 0.870838) < 0.001, `offset ${timing.quarter} at 137.5 ms`);
+      // ease-in-out at a quarter of 550 ms leaves 0.870838 of the stroke hidden.
+      assert.ok(Math.abs(parseFloat(timing.quarter) - 0.870838 * timing.length) < 0.01, `offset ${timing.quarter} at 137.5 ms of ${timing.length}`);
       await page.waitForFunction(() => { const p = document.querySelector("[data-fx~=ticks] path"); return p.getAnimations().length === 0 && getComputedStyle(p).strokeDasharray === "none"; }, undefined, { timeout: 3000 });
       // The rows still below the line stay hidden.
       assert.equal((await state()).at(-1).play, "paused", "the last row has not entered");
@@ -331,6 +351,25 @@ for (const engine of Object.keys(ENGINES)) {
       await sleep(300);
       assert.equal(await page.evaluate(rows[2].rest), true, `a row in view at start never draws: ${await ticks()}`);
     }));
+
+    // ---- a quiet start: nothing written to the document until the visitor scrolls ----------------------------------------
+
+    // The hydration tests (hydration.test.mjs, report.test.mjs) allow no DOM change in the 300 ms after hydration, and
+    // tier 1 starts these rows inside that window. Their viewport (1280 x 720) shows the report's first h2 row at load,
+    // which has not entered (D-066 item 3), so it does not scan.
+    for (const path of ["/", "/projects/certway/", "/report/"]) {
+      test(`a quiet start on ${path}: no change to the rows' elements, no scan bar and no animation before a scroll`, () => withPage(path, { pin: 0, height: 720, init: QUIET }, async (page) => {
+        await sleep(500);
+        const seen = await page.evaluate(() => ({
+          mutations: window.__readingMutations,
+          animations: document.getAnimations().filter((a) => a.playState === "running" && a.effect?.target?.matches?.("[data-fx~=progress], [data-fx=scan-bar], .index, [data-fx~=ticks] path")).length,
+          inView: [...document.querySelectorAll("[data-fx~=scan]")].some((r) => r.getBoundingClientRect().bottom <= innerHeight),
+        }));
+        assert.deepEqual(seen.mutations, [], `${path}: the reading rows changed the document at start`);
+        assert.equal(seen.animations, 0, `${path}: a reading row runs at start`);
+        if (path === "/report/") assert.equal(seen.inView, true, "the report's first h2 row is in view at load");
+      }));
+    }
 
     // ---- a live step: the rank rules apply while the page runs (A-3, DV-01.1), not just at load -------------------------
 

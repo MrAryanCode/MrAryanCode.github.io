@@ -4,7 +4,9 @@
 // does is undone when `signal` aborts (Pause or reduced motion), and a second call after Play starts clean.
 //
 // The scan and the tick draw run once per page view: a row that has scanned, and a tick that has been drawn or shown
-// drawn, is not run again after Play. Entry is read from the rows' rectangles on scroll, in an animation frame.
+// drawn, is not run again after Play. Entry is read from the rows' rectangles on scroll, in an animation frame. A row
+// already in the viewport when `start` runs has not entered (D-066 item 3), so it neither scans nor draws; with the page
+// at the top, `start` changes nothing in the document until the visitor scrolls (the hydration tests' quiet window).
 //
 // Text may not move independently of the document (A-1 (1), (e)): the scan bar is an empty element that moves by
 // transform and opacity only; the index tick swaps the counter's number in place (n, 00, n) with no movement (D-066);
@@ -68,7 +70,10 @@ export function start(root: HTMLElement, signal: AbortSignal): Promise<void> {
   function writeProgress(): void {
     if (!progress || !progressOn) return;
     const span = Math.max(1, document.documentElement.scrollHeight - innerHeight);
-    progress.style.transform = `scaleX(${Math.min(1, Math.max(0, scrollY / span)).toFixed(4)})`;
+    const scale = Math.min(1, Math.max(0, scrollY / span)).toFixed(4);
+    // At the top the stylesheet's scaleX(0) already holds: nothing is written.
+    const transform = scale === "0.0000" ? "" : `scaleX(${scale})`;
+    if (progress.style.transform !== transform) progress.style.transform = transform;
   }
 
   function hideProgress(): void {
@@ -136,10 +141,11 @@ export function start(root: HTMLElement, signal: AbortSignal): Promise<void> {
         drawn.add(path);
         continue;
       }
-      path.setAttribute("pathLength", "1");
+      // The stroke's length in user units (the reference's fallback to pathLength="1"), so no attribute is written.
+      const length = String(path.getTotalLength());
       const anim = path.animate([
-        { strokeDasharray: "1", strokeDashoffset: "1" },
-        { strokeDasharray: "1", strokeDashoffset: "0" },
+        { strokeDasharray: length, strokeDashoffset: length },
+        { strokeDasharray: length, strokeDashoffset: "0" },
       ], { duration: DRAW_MS, easing: DRAW_EASING, fill: "both" });
       anim.pause(); // at its start the backwards fill hides the stroke
       const t: Tick = { li, path, anim };
@@ -151,7 +157,6 @@ export function start(root: HTMLElement, signal: AbortSignal): Promise<void> {
   /** Drawn, with nothing left behind: cancel() returns the stylesheet's tick (never pause(), which holds it hidden). */
   function settle(t: Tick): void {
     t.anim.cancel();
-    t.path.removeAttribute("pathLength");
     drawn.add(t.path);
     ticks.delete(t);
   }
@@ -185,6 +190,8 @@ export function start(root: HTMLElement, signal: AbortSignal): Promise<void> {
     progressOn = line;
     queue();
   }
+
+  for (const row of rows) if (showing(row)) scanned.add(row);
 
   addEventListener("scroll", queue, { signal, passive: true });
   const resized = new ResizeObserver(queue);
